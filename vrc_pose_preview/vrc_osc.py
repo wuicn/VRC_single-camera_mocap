@@ -7,7 +7,8 @@ from typing import NamedTuple
 
 
 DESTINATION = ("127.0.0.1", 9000)
-ZERO_ROTATION = (0.0, 0.0, 0.0)
+ZERO_VECTOR = (0.0, 0.0, 0.0)
+ZERO_ROTATION = ZERO_VECTOR
 ALIGN_DELAY_MS = 5000
 STANCE_SAMPLE_MS = 1000
 DEPTH_STEP_CM = 2
@@ -20,6 +21,7 @@ FOOT_LANDMARKS = {2: (29, 31), 3: (30, 32)}
 TURN_DEGREES_PER_SECOND = 180
 FOOT_NEUTRAL_DEGREES = 4
 HIP_NEUTRAL_DEGREES = 1
+STANDING_DAMPING = 0.92  # 站姿仍保留少量三维变化，尤其是正对镜头的小幅前后动作。
 
 
 def osc_string(value):
@@ -76,9 +78,10 @@ class FootObservation(NamedTuple):
     yaw: float | None
     image_drop: float
     length: float
+    sole_vector: tuple[float, float] | None = None  # 以画面肩踝距离为单位的鞋跟到鞋尖向量。
 
 
-def foot_angles(result):
+def foot_angles(result, projection=None):
     """由脚跟到前脚掌估计俯仰和水平转向。脚尖接近竖直时水平转向不可辨。"""
     if not result.pose_landmarks or not result.pose_world_landmarks:
         return {}
@@ -95,7 +98,12 @@ def foot_angles(result):
         if 0.04 <= length <= 0.35:
             pitch = math.degrees(math.atan2(-dy, horizontal))
             yaw = math.degrees(math.atan2(dx, dz)) if horizontal >= 0.60 * length else None
-            angles[tracker] = FootObservation(pitch, yaw, image[forefoot].y - image[heel].y, length)
+            drop = image[forefoot].y - image[heel].y
+            sole_vector = None
+            if projection is not None:
+                run = image[forefoot].x - image[heel].x
+                sole_vector = (run / projection.height, drop / projection.height)
+            angles[tracker] = FootObservation(pitch, yaw, drop, length, sole_vector)
     return angles
 
 
@@ -110,15 +118,16 @@ def neutral_foot_angles(frames):
             neutral[tracker] = FootObservation(
                 median(s.pitch for s in samples), math.remainder(yaw, 360),
                 median(s.image_drop for s in samples), median(s.length for s in samples),
+                component_medians(s.sole_vector for s in samples if s.sole_vector is not None) or None,
             )
     return neutral
 
 
-def follow_angle(previous, angle, neutral, alpha, max_turn, deadband):
+def follow_angle(previous, angle, neutral, alpha, max_turn, deadband, gain=1.0):
     if angle is None:
         return previous
     delta = math.remainder(angle - neutral, 360)
-    target = math.copysign(max(0.0, abs(delta) - deadband), delta)
+    target = gain * math.copysign(max(0.0, abs(delta) - deadband), delta)
     turn = alpha * math.remainder(target - previous, 360)
     return math.remainder(previous + max(-max_turn, min(max_turn, turn)), 360)
 
@@ -142,6 +151,61 @@ def observed_median(values, default=None):
 
 def component_medians(samples):
     return tuple(median(column) for column in zip(*samples))
+
+
+def motion_weight(change, quiet, moving):
+    fraction = max(0.0, min(1.0, (change - quiet) / (moving - quiet)))
+    return fraction * fraction * (3 - 2 * fraction)
+
+
+class StandingProjection(NamedTuple):
+    height: float
+    hip_angle: float
+    upper_x: float
+    lower_x: float
+    torso_fraction: float
+    neck_x: float | None
+    neck_y: float | None
+
+    @classmethod
+    def measure(cls, image, positions, projected_span, world):
+        if projected_span is None or "shoulders" not in positions:
+            return None
+        # 侧身时正面投影不再能用来确认站直。允许双耳出画，肩、髋和两踝仍须可见。
+        across = world[23].x - world[24].x
+        if abs(world[23].z - world[24].z) > 0.75 * across:
+            return None
+
+        def center(left, right):
+            return (image[left].x + image[right].x) / 2, (image[left].y + image[right].y) / 2
+
+        sx, sy = center(11, 12)
+        hx, hy = center(23, 24)
+        fx, fy = center(27, 28)
+        height = fy - sy
+        if height <= 0.10:
+            return None
+        neck_x = neck_y = None
+        if all(landmark_visible(image[i], 0.35, HEAD_FRAME_MARGIN) for i in (7, 8)):
+            ex, ey = center(7, 8)
+            neck_x, neck_y = (ex - sx) / height, (ey - sy) / height
+        hip_angle = math.degrees(math.atan2(image[23].y - image[24].y, image[23].x - image[24].x))
+        return cls(height, hip_angle, (sx - hx) / height, (hx - fx) / height, (hy - sy) / height, neck_x, neck_y)
+
+    def movement(self, neutral):
+        # 相对位置除以当帧肩踝高度，同一站姿站近一点或移到画面一侧也能比较。
+        # 抬高一侧胯骨可单独改变腰的旋转，站姿判断使用肩、腰、双踝中点和可见的头。
+        changes = [abs(self.upper_x - neutral.upper_x), abs(self.lower_x - neutral.lower_x),
+                   abs(self.torso_fraction - neutral.torso_fraction)]
+        if self.neck_x is not None and neutral.neck_x is not None:
+            changes.extend((abs(self.neck_x - neutral.neck_x), abs(self.neck_y - neutral.neck_y)))
+        return motion_weight(max(changes), 0.018, 0.060)
+
+    def supported_roll(self, neutral, delta, damping):
+        # 画面里髋线几乎水平时，限制三维模型单独估出来的骨盆倾斜。
+        visible = math.copysign(1.0, delta) * (self.hip_angle - neutral.hip_angle)
+        excess = max(0.0, abs(delta) - (1.5 + max(0.0, visible)))
+        return delta - damping * math.copysign(excess, delta)
 
 
 class StandingFeet(NamedTuple):
@@ -172,8 +236,7 @@ class StandingFeet(NamedTuple):
         image_change = abs(image[27].y - image[28].y - self.image_gap) / self.image_height
         height_change = abs(left[1] - right[1] - self.height_gap) / self.height
         # 以站姿头踝距离为尺度，约 2% 内视为站姿波动，8% 时使用完整观测。
-        weight = max(0.0, min(1.0, (max(image_change, height_change) - 0.02) / 0.06))
-        return weight * weight * (3 - 2 * weight)
+        return motion_weight(max(image_change, height_change), 0.02, 0.08)
 
     def lateral_adjustment(self, span, projected, neutral_projected, movement):
         if projected is None or neutral_projected is None or movement >= 1:
@@ -242,10 +305,25 @@ class StanceSample(NamedTuple):
     angles: dict[int, FootObservation]
     hip_roll: float | None
     projected_span: float | None
-    depths: tuple[float, float, float]  # 腰、左踝、右踝分别相对头部的前后距离。
+    offsets: dict[int, tuple[float, float, float]]  # 三个点分别相对头部的站姿位置。
+    projection: StandingProjection | None
     neck_offset: tuple[float, float, float]
     pitch: float
     lean: float
+
+
+class StanceCorrection(NamedTuple):
+    foot_adjustment: tuple[float, float, float] = ZERO_VECTOR  # 加到左脚、从右脚减去的间距修正。
+    waist_bias: tuple[float, float, float] = ZERO_VECTOR
+    foot_bias: tuple[float, float, float] = ZERO_VECTOR  # 两脚共有的偏移，不改变脚距。
+    damping: float = 0.0
+
+    def faded(self, fraction):
+        def scaled(vector):
+            return tuple(v * fraction for v in vector)
+
+        return StanceCorrection(scaled(self.foot_adjustment), scaled(self.waist_bias),
+                                scaled(self.foot_bias), self.damping * fraction)
 
 
 class LiveTrackers:
@@ -261,11 +339,13 @@ class LiveTrackers:
         self.neutral_hip_roll = 0.0
         self.neutral_projected_span = None
         self.neutral_feet = {}
-        self.neutral_depths = {}
+        self.neutral_offsets = {}
+        self.neutral_projection = None
         self.depth_trim_cm = 0
         self.stance_samples = []
         self.standing_feet = None
-        self.last_foot_adjustments = None
+        self.last_stance_correction = None
+        self.last_standing_bias = None
         self.scale = 1.0
         self.smoothed = {}
         self.last_frame_ms = None
@@ -274,11 +354,13 @@ class LiveTrackers:
         self.align_at = timestamp_ms + ALIGN_DELAY_MS
         self.anchor = None
         self.neutral_feet.clear()
-        self.neutral_depths.clear()
+        self.neutral_offsets.clear()
+        self.neutral_projection = None
         self.depth_trim_cm = 0
         self.stance_samples.clear()
         self.standing_feet = None
-        self.last_foot_adjustments = None
+        self.last_stance_correction = None
+        self.last_standing_bias = None
         self.smoothed.clear()
         self.last_frame_ms = None
 
@@ -295,27 +377,81 @@ class LiveTrackers:
     def send(self, tracker, field, xyz):
         self.sender.sendto(tracker_packet(tracker, field, xyz), self.destination)
 
-    def foot_adjustments(self, positions, image, projected_span, timestamp_ms):
-        """左右脚各分担一半间距修正，保留双脚中点。"""
+    def standing_bias(self, hips, feet, head, observed_head, damping, timestamp_ms):
+        neutral_feet = midpoint(self.neutral_offsets[2], self.neutral_offsets[3])
+        measured = (
+            tuple(a - b - c for a, b, c in zip(hips, head, self.neutral_offsets[1])),
+            tuple(a - b - c for a, b, c in zip(feet, head, neutral_feet)),
+        )
+        # 一只脚刚离地时，刚才测到的共同偏差仍然存在。逐渐放开，避免起步时腰和支撑脚一起跳。
+        previous = (ZERO_VECTOR, ZERO_VECTOR)
+        carry = 0.0
+        if self.last_standing_bias is not None:
+            stamp, source, last = self.last_standing_bias
+            if source == observed_head:
+                previous = last
+                carry = (STANDING_DAMPING - damping) * (1 - motion_weight(timestamp_ms - stamp, 600, 1800))
+        if damping >= 0.90 * STANDING_DAMPING:
+            self.last_standing_bias = timestamp_ms, observed_head, measured
+        return tuple(tuple(damping * v + carry * p for v, p in zip(now, old))
+                     for now, old in zip(measured, previous))
+
+    def stance_correction(self, positions, image, projected_span, projection, head, pitch_delta, timestamp_ms):
+        """计算两脚间距的误差，以及站直时三个点相对头部的共同漂移。"""
         left, right = positions.get(2), positions.get(3)
         stance = self.standing_feet
-        if left is not None and right is not None:
+        if left is not None and right is not None and head is not None:
             weight = stance.movement_weight(left, right, image)
             lateral = stance.lateral_adjustment(
                 right[0] - left[0], projected_span, self.neutral_projected_span, weight
             )
-            neutral_gap = self.neutral_depths[2] - self.neutral_depths[3]
+            left_z, right_z = self.neutral_offsets[2][2], self.neutral_offsets[3][2]
+            neutral_gap = left_z - right_z
             depth_change = left[2] - right[2] - neutral_gap
             # 并排着地时减弱 80% 的深度差变化，修正量由左右脚各分一半。
             adjustment = 0.8 * (1 - weight) * depth_change / 2
-            self.last_foot_adjustments = timestamp_ms, lateral, adjustment
-            return lateral, adjustment, weight < 0.5
-        lateral = adjustment = 0.0
-        if self.last_foot_adjustments is not None:
-            stamp, last_lateral, last_depth = self.last_foot_adjustments
+            damping = 0.0
+            waist_bias = foot_bias = ZERO_VECTOR
+            if projection is not None and self.neutral_projection is not None and pitch_delta is not None:
+                # 明显前倾时也放行，防止正面镜头下沿深度方向的弯腰被误判为站直。
+                bow = motion_weight(abs(math.degrees(pitch_delta)), 14.0, 30.0)
+                motion = max(weight, projection.movement(self.neutral_projection), bow)
+                damping = STANDING_DAMPING * (1 - motion)
+                waist_bias, foot_bias = self.standing_bias(
+                    positions[1], midpoint(left, right), head, "head" in positions, damping, timestamp_ms
+                )
+            else:
+                self.last_standing_bias = None
+            height_error = (left[1] - right[1]) - (self.neutral_offsets[2][1] - self.neutral_offsets[3][1])
+            correction = StanceCorrection((lateral, -damping * height_error / 2, -adjustment),
+                                          waist_bias, foot_bias, damping)
+            self.last_stance_correction = timestamp_ms, correction
+            return correction, weight < 0.5
+        if self.last_stance_correction is not None:
+            stamp, last = self.last_stance_correction
             fade = max(0.0, 1 - (timestamp_ms - stamp) / TRACKER_HOLD_MS)
-            lateral, adjustment = last_lateral * fade, last_depth * fade
-        return lateral, adjustment, False
+            if fade == 0.0:
+                self.last_standing_bias = None
+            return last.faded(fade), False
+        return StanceCorrection(), False
+
+    def tracker_target(self, tracker, position, head, correction, aligning):
+        neutral = self.neutral_offsets[tracker]
+        deviation = tuple(a - b - c for a, b, c in zip(position, head, neutral))
+        rest_x = 0.0
+        bias = correction.waist_bias
+        if tracker in FOOT_LANDMARKS:
+            side = 1 if tracker == 2 else -1
+            rest_x = -side * self.standing_feet.ankle_span / 2
+            bias = correction.foot_bias
+            deviation = tuple(d + side * a for d, a in zip(deviation, correction.foot_adjustment))
+        if self.neutral_projection is None:
+            rest_x = neutral[0]
+        # C 对准这一帧使用最后一秒的站姿中位数；三点的初始深度都在头部平面上。
+        offset = (rest_x, neutral[1], 0.0)
+        if not aligning:
+            offset = tuple(r + d - b for r, d, b in zip(offset, deviation, bias))
+        return tuple(a + self.scale * b for a, b in zip(self.anchor, offset))
 
     def update(self, result, visible_points, timestamp_ms):
         if self.align_at is None and self.anchor is None:
@@ -330,10 +466,12 @@ class LiveTrackers:
         aligning = self.align_at is not None
         positions = tracker_positions(result, visible_points, aligning=aligning)
         image = result.pose_landmarks[0] if result.pose_landmarks else []
-        angles = foot_angles(result)
         pitch, torso_lean = torso_angles(positions)
-        hip_roll = pelvis_roll(result.pose_world_landmarks[0]) if 1 in positions else None
+        world = result.pose_world_landmarks[0] if positions else []
+        hip_roll = pelvis_roll(world) if 1 in positions else None
         projected_span = projected_ankle_span(result, positions)
+        projection = StandingProjection.measure(image, positions, projected_span, world)
+        angles = foot_angles(result, projection)
         head = positions.get("head")
         if aligning:
             if head is None:
@@ -347,7 +485,8 @@ class LiveTrackers:
             self.stance_samples.append(StanceSample(
                 timestamp_ms=timestamp_ms, feet=stance, angles=angles,
                 hip_roll=hip_roll, projected_span=projected_span,
-                depths=tuple(positions[tracker][2] - head[2] for tracker in TRACKER_IDS),
+                offsets={k: tuple(a - b for a, b in zip(positions[k], head)) for k in TRACKER_IDS},
+                projection=projection,
                 neck_offset=tuple(a - b for a, b in zip(head, positions["shoulders"])),
                 pitch=pitch, lean=torso_lean,
             ))
@@ -358,7 +497,10 @@ class LiveTrackers:
             self.neutral_feet = neutral_foot_angles([s.angles for s in recent])
             self.neutral_hip_roll = observed_median((s.hip_roll for s in recent), 0.0)
             self.neutral_projected_span = observed_median(s.projected_span for s in recent)
-            self.neutral_depths = dict(zip(TRACKER_IDS, component_medians(s.depths for s in recent)))
+            self.neutral_offsets = {k: component_medians(s.offsets[k] for s in recent) for k in TRACKER_IDS}
+            projections = [s.projection for s in recent if s.projection is not None]
+            if projections:
+                self.neutral_projection = StandingProjection(*(observed_median(col) for col in zip(*projections)))
             self.neck_offset = component_medians(s.neck_offset for s in recent)
             self.neutral_pitch = median(s.pitch for s in recent)
             self.neutral_torso_lean = median(s.lean for s in recent)
@@ -366,8 +508,8 @@ class LiveTrackers:
             if self.height_m is not None:
                 # 双耳中点到脚踝的站立距离估为全身高度的 90%。
                 self.scale = self.height_m * 0.9 / self.standing_feet.height
-            floor_y = min(left[1], right[1]) - 0.05 / self.scale
-            self.anchor = (self.scale * head[0], self.scale * (head[1] - floor_y), self.scale * head[2])
+            ankle_y = min(self.neutral_offsets[k][1] for k in FOOT_LANDMARKS)
+            self.anchor = (self.scale * head[0], 0.05 - self.scale * ankle_y, self.scale * head[2])
             self.align_at = None
             self.send("head", "rotation", ZERO_ROTATION)
 
@@ -380,12 +522,17 @@ class LiveTrackers:
 
         previous_frame_ms = self.last_frame_ms
         elapsed_ms = 0 if previous_frame_ms is None else timestamp_ms - previous_frame_ms
+        if elapsed_ms >= REACQUIRE_MS:
+            self.last_standing_bias = None
         alpha = 1.0 if previous_frame_ms is None else 1 - math.exp(-elapsed_ms / SMOOTHING_MS)
         max_turn = elapsed_ms * TURN_DEGREES_PER_SECOND / 1000
         self.last_frame_ms = timestamp_ms
-        lateral_adjustment, depth_adjustment, feet_level = self.foot_adjustments(
-            positions, image, projected_span, timestamp_ms
-        )
+        if aligning:
+            correction, feet_level = StanceCorrection(), True
+        else:
+            correction, feet_level = self.stance_correction(
+                positions, image, projected_span, projection, head, pitch_delta, timestamp_ms
+            )
         current = {}
         live_count = 0
         for tracker in TRACKER_IDS:
@@ -399,18 +546,7 @@ class LiveTrackers:
                     current[tracker] = previous
                 continue
 
-            x, y, z = position
-            if tracker in FOOT_LANDMARKS:
-                side = 1 if tracker == 2 else -1
-                x += side * lateral_adjustment
-                z -= side * depth_adjustment
-            # VRChat 会把锚点放在头骨位置。发送前先对相对头部的偏移做平滑。
-            depth = 0.0 if aligning else z - head[2] - self.neutral_depths[tracker]
-            target = (
-                self.anchor[0] + self.scale * (x - head[0]),
-                self.anchor[1] + self.scale * (y - head[1]),
-                self.anchor[2] + self.scale * depth,
-            )
+            target = self.tracker_target(tracker, position, head, correction, aligning)
             old_position, old_rotation, _ = previous or (target, ZERO_ROTATION, timestamp_ms)
             blend = alpha
             if previous is not None and timestamp_ms - previous[2] >= TRACKER_HOLD_MS:
@@ -418,11 +554,18 @@ class LiveTrackers:
                 blend = 1.0 if previous[2] == previous_frame_ms else min(alpha, 0.45)
             xyz = tuple(a + blend * (b - a) for a, b in zip(old_position, target))
             rotation = old_rotation
-            if tracker == 1:
+            if aligning:
+                rotation = ZERO_ROTATION
+            elif tracker == 1:
                 waist_pitch = old_rotation[0]
                 if pitch_delta is not None:
-                    target_pitch = max(-55.0, min(85.0, math.degrees(pitch_delta)))
+                    target_pitch = max(-55.0, min(85.0, math.degrees(pitch_delta))) * (1 - correction.damping)
                     waist_pitch += blend * (target_pitch - waist_pitch)
+                if hip_roll is not None and projection is not None and self.neutral_projection is not None:
+                    roll_delta = projection.supported_roll(
+                        self.neutral_projection, hip_roll - self.neutral_hip_roll, correction.damping
+                    )
+                    hip_roll = self.neutral_hip_roll + roll_delta
                 roll = follow_angle(
                     old_rotation[2], hip_roll, self.neutral_hip_roll, blend, max_turn, HIP_NEUTRAL_DEGREES
                 )
@@ -434,9 +577,13 @@ class LiveTrackers:
                 if tracker in self.neutral_feet:
                     neutral = self.neutral_feet[tracker]
                     foot_pitch = self.standing_feet.supported_pitch(foot, neutral)
+                    gain = 1.0
+                    if foot.sole_vector is not None and neutral.sole_vector is not None:
+                        change = math.dist(foot.sole_vector, neutral.sole_vector)
+                        gain -= correction.damping * (1 - motion_weight(change, 0.012, 0.035))
                     rotation = (
-                        follow_angle(old_rotation[0], foot_pitch, neutral.pitch, blend, max_turn, FOOT_NEUTRAL_DEGREES),
-                        follow_angle(old_rotation[1], foot.yaw, neutral.yaw, blend, max_turn, FOOT_NEUTRAL_DEGREES),
+                        follow_angle(old_rotation[0], foot_pitch, neutral.pitch, blend, max_turn, FOOT_NEUTRAL_DEGREES, gain),
+                        follow_angle(old_rotation[1], foot.yaw, neutral.yaw, blend, max_turn, FOOT_NEUTRAL_DEGREES, gain),
                         0.0,
                     )
             sample = (xyz, rotation, timestamp_ms)

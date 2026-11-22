@@ -159,7 +159,114 @@ class FootTrackingTests(unittest.TestCase):
             left = self.packets["/tracking/trackers/2/position"][0]
             right = self.packets["/tracking/trackers/3/position"][0]
             self.assertAlmostEqual(right - left, 0.24, places=5)
-            self.assertAlmostEqual((right + left) / 2, 0.04, places=5)
+            self.assertLess(abs((right + left) / 2), 0.005)
+
+    def test_standing_with_hidden_head_rejects_shared_drift_and_shoe_jitter(self):
+        neutral = self.packets.copy()
+        for stamp in range(50, 2451, 50):
+            sign = 1 if stamp // 400 % 2 else -1
+            result = pose()
+            image, world = result.pose_landmarks[0], result.pose_world_landmarks[0]
+            for ear in (7, 8):
+                image[ear].y = -0.04
+            # 鞋、髋、肩的画面观测不动。三维估计却让上身和双脚往相反方向漂。
+            for shoulder in (11, 12):
+                world[shoulder].x += sign * 0.07
+                world[shoulder].z += sign * 0.08
+            world[23].y += sign * 0.023
+            world[24].y -= sign * 0.023
+            for ankle, heel, toe in ((27, 29, 31), (28, 30, 32)):
+                for index in (ankle, heel, toe):
+                    world[index].x -= sign * 0.06
+                    world[index].y += sign * 0.012
+                    world[index].z -= sign * 0.09
+                world[toe].x += sign * 0.09
+            self.assertIn("Head est.", self.send_pose(stamp, result))
+            for tracker in (1, 2, 3):
+                pos = f"/tracking/trackers/{tracker}/position"
+                rot = f"/tracking/trackers/{tracker}/rotation"
+                for actual, initial in zip(self.packets[pos], neutral[pos]):
+                    self.assertLess(abs(actual - initial), 0.025)
+                self.assertLess(max(map(abs, self.packets[rot])), 2.0)
+
+    def test_standing_center_is_under_head_after_recalibrating_with_lateral_bias(self):
+        self.sender.align(1000)
+        standing = pose()
+        world = standing.pose_world_landmarks[0]
+        for ear in (7, 8):
+            world[ear].x += 0.08
+        for ankle in (27, 28):
+            world[ankle].x += 0.045
+        for stamp in (5000, 5400, 5700):
+            self.send_pose(stamp, standing)
+        for stamp, extra in ((6000, 0.15), (6300, 0.0)):
+            # 不让倒计时最后一帧的额外偏差盖过站姿中位数。
+            for ear in (7, 8):
+                world[ear].x += extra
+            self.send_pose(stamp, standing)
+            for ear in (7, 8):
+                world[ear].x -= extra
+            head = self.packets["/tracking/trackers/head/position"][0]
+            self.assertAlmostEqual(self.packets["/tracking/trackers/1/position"][0], head)
+            left = self.packets["/tracking/trackers/2/position"][0]
+            right = self.packets["/tracking/trackers/3/position"][0]
+            self.assertAlmostEqual((right + left) / 2, head)
+            self.assertAlmostEqual(right - left, 0.24)
+
+    def test_visible_weight_shift_and_wider_stance_keep_their_reach(self):
+        for stamp, shifts in ((300, (0.14, 0.14)), (600, (-0.10, 0.10))):
+            result = pose()
+            for foot, shift in zip(((27, 29, 31), (28, 30, 32)), shifts):
+                for index in foot:
+                    result.pose_world_landmarks[0][index].x -= shift
+                    result.pose_landmarks[0][index].x -= shift * 0.4
+            self.send_pose(stamp, result)
+            for tracker, expected in ((2, -0.12 + shifts[0]), (3, 0.12 + shifts[1])):
+                self.assertAlmostEqual(self.packets[f"/tracking/trackers/{tracker}/position"][0], expected)
+
+    def test_starting_a_step_keeps_the_recent_bias_of_waist_and_supporting_foot(self):
+        standing = pose()
+        for ear in (7, 8):
+            standing.pose_world_landmarks[0][ear].z -= 0.12
+        self.send_pose(300, standing)
+        before = self.packets.copy()
+        # 同一个头部深度误差仍在，只把左脚抬高。腰和右脚不应随起步向后跳。
+        standing.pose_world_landmarks[0][27].y -= 0.25
+        standing.pose_landmarks[0][27].y -= 0.15
+        for stamp in (350, 450, 600):
+            self.send_pose(stamp, standing)
+            for tracker in (1, 3):
+                address = f"/tracking/trackers/{tracker}/position"
+                self.assertAlmostEqual(self.packets[address][2], before[address][2])
+        left = "/tracking/trackers/2/position"
+        self.assertGreater(self.packets[left][1] - before[left][1], 0.23)
+        self.sender.align(1000)
+        self.send_pose(6000, pose())
+        self.assert_depth_offsets((0, 0, 0))
+
+    def test_crouch_bow_and_visible_head_motion_with_planted_feet(self):
+        left = "/tracking/trackers/2/position"
+        neutral = self.packets[left]
+        crouched = pose()
+        for index in (7, 8, 11, 12, 23, 24):
+            crouched.pose_world_landmarks[0][index].y += 0.30
+            crouched.pose_landmarks[0][index].y += 0.30 * 0.75 / 1.53
+        self.send_pose(300, crouched)
+        self.assertAlmostEqual(self.packets[left][1] - neutral[1], 0.30)
+
+        bent = pose()
+        for index in (7, 8, 11, 12):
+            bent.pose_world_landmarks[0][index].z -= 0.35
+        self.send_pose(600, bent)
+        self.assertGreater(self.packets["/tracking/trackers/1/rotation"][0], 35.0)
+        self.assertAlmostEqual(self.packets[left][2] - neutral[2], -0.35)
+
+        lean = pose()
+        for index in (7, 8):
+            lean.pose_world_landmarks[0][index].x -= 0.16
+            lean.pose_landmarks[0][index].x -= 0.16 * 0.4
+        self.send_pose(900, lean)
+        self.assertAlmostEqual(self.packets[left][0] - neutral[0], -0.16)
 
     def test_visible_side_step_and_foot_lift_keep_their_lateral_reach(self):
         step = pose()
