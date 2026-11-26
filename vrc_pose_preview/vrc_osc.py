@@ -5,6 +5,8 @@ from statistics import median
 import struct
 from typing import NamedTuple
 
+from floor_depth import FloorDepth, motion_weight
+
 
 DESTINATION = ("127.0.0.1", 9000)
 ZERO_VECTOR = (0.0, 0.0, 0.0)
@@ -153,9 +155,11 @@ def component_medians(samples):
     return tuple(median(column) for column in zip(*samples))
 
 
-def motion_weight(change, quiet, moving):
-    fraction = max(0.0, min(1.0, (change - quiet) / (moving - quiet)))
-    return fraction * fraction * (3 - 2 * fraction)
+def floor_view(image):
+    indices = (27, 29, 31, 28, 30, 32)  # 左、右脚的踝、跟、尖。
+    if not image or not all(landmark_visible(image[i], 0.55) for i in (27, 29, 28, 30)):
+        return None
+    return tuple((image[i].x, image[i].y) if landmark_visible(image[i], 0.55) else None for i in indices)
 
 
 class StandingProjection(NamedTuple):
@@ -166,6 +170,7 @@ class StandingProjection(NamedTuple):
     torso_fraction: float
     neck_x: float | None
     neck_y: float | None
+    shoulder_ratio: float
 
     @classmethod
     def measure(cls, image, positions, projected_span, world):
@@ -190,7 +195,18 @@ class StandingProjection(NamedTuple):
             ex, ey = center(7, 8)
             neck_x, neck_y = (ex - sx) / height, (ey - sy) / height
         hip_angle = math.degrees(math.atan2(image[23].y - image[24].y, image[23].x - image[24].x))
-        return cls(height, hip_angle, (sx - hx) / height, (hx - fx) / height, (hy - sy) / height, neck_x, neck_y)
+        shoulder_ratio = (image[11].x - image[12].x) / (image[23].x - image[24].x)
+        return cls(height, hip_angle, (sx - hx) / height, (hx - fx) / height, (hy - sy) / height,
+                   neck_x, neck_y, shoulder_ratio)
+
+    def bow_evidence(self, neutral, pitch_delta):
+        # 躯干投影缩短，且肩宽相对髋宽按估计的前倾/后仰方向变化时，恢复前后位移。
+        if neutral.shoulder_ratio <= 0 or self.shoulder_ratio <= 0:
+            return 0.0
+        widening = (self.shoulder_ratio / neutral.shoulder_ratio - 1) * math.copysign(1.0, pitch_delta)
+        return (motion_weight(abs(math.degrees(pitch_delta)), 7, 18)
+                * motion_weight(neutral.torso_fraction - self.torso_fraction, 0.006, 0.025)
+                * motion_weight(widening, 0.02, 0.08))
 
     def movement(self, neutral):
         # 相对位置除以当帧肩踝高度，同一站姿站近一点或移到画面一侧也能比较。
@@ -310,6 +326,7 @@ class StanceSample(NamedTuple):
     neck_offset: tuple[float, float, float]
     pitch: float
     lean: float
+    floor_view: tuple | None
 
 
 class StanceCorrection(NamedTuple):
@@ -349,6 +366,7 @@ class LiveTrackers:
         self.scale = 1.0
         self.smoothed = {}
         self.last_frame_ms = None
+        self.floor_depth = FloorDepth()
 
     def align(self, timestamp_ms):
         self.align_at = timestamp_ms + ALIGN_DELAY_MS
@@ -363,10 +381,13 @@ class LiveTrackers:
         self.last_standing_bias = None
         self.smoothed.clear()
         self.last_frame_ms = None
+        self.floor_depth = FloorDepth()
 
     def handle_key(self, key, timestamp_ms):
         if key in (ord("c"), ord("C")):
             self.align(timestamp_ms)
+        elif key in (ord("d"), ord("D")):
+            self.floor_depth.start(timestamp_ms, ALIGN_DELAY_MS)
         elif key in (ord("f"), ord("F")):
             self.depth_trim_cm += DEPTH_STEP_CM
         elif key in (ord("b"), ord("B")):
@@ -420,6 +441,11 @@ class LiveTrackers:
                 waist_bias, foot_bias = self.standing_bias(
                     positions[1], midpoint(left, right), head, "head" in positions, damping, timestamp_ms
                 )
+                waist_z = positions[1][2] - head[2] - self.neutral_offsets[1][2]
+                if waist_z * pitch_delta < 0:
+                    restore_z = waist_z * damping * projection.bow_evidence(self.neutral_projection, pitch_delta)
+                    waist_bias = (*waist_bias[:2], waist_bias[2] - restore_z)
+                    foot_bias = (*foot_bias[:2], foot_bias[2] - restore_z)
             else:
                 self.last_standing_bias = None
             height_error = (left[1] - right[1]) - (self.neutral_offsets[2][1] - self.neutral_offsets[3][1])
@@ -452,6 +478,31 @@ class LiveTrackers:
         if not aligning:
             offset = tuple(r + d - b for r, d, b in zip(offset, deviation, bias))
         return tuple(a + self.scale * b for a, b in zip(self.anchor, offset))
+
+    def floor_offsets(self, image, positions, projection, correction, timestamp_ms):
+        floor = self.floor_depth
+        if floor.deadline is None and floor.step_gap is None:
+            return 0.0, 0.0
+        motion = None
+        gap_m = 0.0
+        if projection is not None:
+            left, right = positions[2], positions[3]
+            height_change = (left[1] - right[1] - self.standing_feet.height_gap) / self.standing_feet.height
+            motion = floor.observe(floor_view(image), height_change)
+            # 两脚的头部参考、共同偏差和手动微调相消。这里比较的是最终发送的米数。
+            neutral_gap = self.neutral_offsets[2][2] - self.neutral_offsets[3][2]
+            gap_m = self.scale * (left[2] - right[2] - neutral_gap + 2 * correction.foot_adjustment[2])
+        floor.sample_step(timestamp_ms, motion, STANCE_SAMPLE_MS)
+        return floor.offsets(motion, gap_m, timestamp_ms, TRACKER_HOLD_MS)
+
+    def depth_status(self, timestamp_ms):
+        text = self.floor_depth.message
+        if self.floor_depth.step_gap is not None and self.floor_depth.deadline is None:
+            left, right = self.smoothed.get(2), self.smoothed.get(3)
+            if left and right and left[2] == right[2] == timestamp_ms:
+                gap_cm = round(100 * (left[0][2] - right[0][2]))
+                return f"{text} | L-R {gap_cm:+d}cm"
+        return text
 
     def update(self, result, visible_points, timestamp_ms):
         if self.align_at is None and self.anchor is None:
@@ -488,12 +539,14 @@ class LiveTrackers:
                 offsets={k: tuple(a - b for a, b in zip(positions[k], head)) for k in TRACKER_IDS},
                 projection=projection,
                 neck_offset=tuple(a - b for a, b in zip(head, positions["shoulders"])),
-                pitch=pitch, lean=torso_lean,
+                pitch=pitch, lean=torso_lean, floor_view=floor_view(image) if projection is not None else None,
             ))
             if countdown is not None:
                 return countdown
             recent = [s for s in self.stance_samples if timestamp_ms - s.timestamp_ms <= STANCE_SAMPLE_MS]
             self.standing_feet = StandingFeet(*component_medians(s.feet for s in recent))
+            self.floor_depth.set_stance([s.floor_view for s in recent if s.floor_view is not None],
+                                        self.standing_feet.image_height)
             self.neutral_feet = neutral_foot_angles([s.angles for s in recent])
             self.neutral_hip_roll = observed_median((s.hip_roll for s in recent), 0.0)
             self.neutral_projected_span = observed_median(s.projected_span for s in recent)
@@ -529,10 +582,12 @@ class LiveTrackers:
         self.last_frame_ms = timestamp_ms
         if aligning:
             correction, feet_level = StanceCorrection(), True
+            floor_z = (0.0, 0.0)
         else:
             correction, feet_level = self.stance_correction(
                 positions, image, projected_span, projection, head, pitch_delta, timestamp_ms
             )
+            floor_z = self.floor_offsets(image, positions, projection, correction, timestamp_ms)
         current = {}
         live_count = 0
         for tracker in TRACKER_IDS:
@@ -547,6 +602,8 @@ class LiveTrackers:
                 continue
 
             target = self.tracker_target(tracker, position, head, correction, aligning)
+            if tracker in FOOT_LANDMARKS:
+                target = (*target[:2], target[2] + floor_z[tracker - 2])
             old_position, old_rotation, _ = previous or (target, ZERO_ROTATION, timestamp_ms)
             blend = alpha
             if previous is not None and timestamp_ms - previous[2] >= TRACKER_HOLD_MS:

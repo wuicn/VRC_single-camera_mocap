@@ -121,7 +121,8 @@ def run_camera(camera_index, model_file, send_osc=False, height_cm=None):
         with connection as sender, vision.PoseLandmarker.create_from_options(options) as landmarker:
             live = LiveTrackers(sender, height_cm=height_cm) if sender is not None else None
             if live is not None:
-                print("动捕预览按键　C 重新对准，F 将三个点前移，B 后移，0 清除微调。", flush=True)
+                print("动捕预览按键　C 对准站姿，D 校准迈步深度，F 前移，B 后移，0 清除微调。", flush=True)
+                print("按 D 后有 5 秒到位。右脚留在 C 时的脚印，左脚向镜头迈约 30 厘米，两脚踩平。", flush=True)
             cv2.namedWindow(WINDOW, cv2.WINDOW_NORMAL)
             last_timestamp = -1
             last_seen = {}
@@ -137,6 +138,9 @@ def run_camera(camera_index, model_file, send_osc=False, height_cm=None):
                     if live.depth_trim_cm:
                         status += f" | Depth {live.depth_trim_cm:+d}cm"
                     label(frame, status, 12, 48)
+                    depth_status = live.depth_status(timestamp)
+                    if depth_status:
+                        label(frame, depth_status, 12, 72)
                 cv2.imshow(WINDOW, frame)
                 key = cv2.waitKey(1)
                 if key == 27 or cv2.getWindowProperty(WINDOW, cv2.WND_PROP_VISIBLE) < 1:
